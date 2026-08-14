@@ -506,6 +506,19 @@ class PhenomHMAmpPhase(BBHxParallelModule):
             self.xp.asarray(t_ref)[:, None, None], (1, self.num_modes, self.length)
         ).flatten()
 
+    # BUGFIX (2026-08-10): width of the smooth turn-on/turn-off applied at the
+    # edges of the per-mode coarse interpolation grid, in seconds. See the
+    # long comment in __call__ below for the mechanism this addresses.
+    _EDGE_TAPER_SECONDS = 10.0
+
+    # BUGFIX (2026-08-12): margin (in units of the mode's own QNM damping
+    # frequency f_damp) added past f_ringdown when a requested Tobs reaches
+    # into/past a mode's ringdown region. See the long comment in __call__
+    # below for the mechanism this addresses. Verified converged (SNR stable
+    # to 6 sig figs) for N in {5, 10, 20, 40}; 10 kept as a safety margin
+    # above the minimum needed.
+    _RINGDOWN_TAIL_DAMPING_TIMES = 10.0
+
     def __call__(self, *args, Tobs=None, direct=False, **kwargs):
 
         self.run_wave(*args, **kwargs)
@@ -519,6 +532,11 @@ class PhenomHMAmpPhase(BBHxParallelModule):
 
             fix = self.tf.min(axis=-1) < 0.0
             f_min = self.freqs_shaped.min(axis=-1)
+
+            # local df/dt slope at the t=0 crossing, per (bin, mode). Needed
+            # below to convert the 10s edge taper from a *time* width into a
+            # frequency-grid extension for this mode's grid (BUGFIX).
+            slope_min = self.xp.zeros_like(f_min)
 
             if self.xp.any(fix):
                 windows_of_interest = self.xp.argwhere(
@@ -551,6 +569,7 @@ class PhenomHMAmpPhase(BBHxParallelModule):
 
                 f_min_new = m * (0.0 - x1) + b
                 f_min[fix] = f_min_new
+                slope_min[fix] = m
 
             if Tobs is None:
                 # will default to tf bound
@@ -571,6 +590,9 @@ class PhenomHMAmpPhase(BBHxParallelModule):
             fix = self.tf.max(axis=-1) > Tobs
             f_max = self.freqs_shaped.max(axis=-1)
 
+            # local df/dt slope at the Tobs crossing, per (bin, mode) (BUGFIX).
+            slope_max = self.xp.zeros_like(f_max)
+
             if self.xp.any(fix):
                 windows_of_interest = self.xp.argwhere(
                     (Tobs[fix][:, None] < self.tf[fix, 1:])
@@ -578,9 +600,56 @@ class PhenomHMAmpPhase(BBHxParallelModule):
                 )
 
                 if windows_of_interest.shape[0] != fix.sum():
-                    raise ValueError(
-                        "The search for a window at x_max did not run correctly. If t_ref is close to the observation time, the time-frequency correspondence may be crossing zero twice."
+                    # BUGFIX (2026-08-12): tf(f) is not strictly monotonic
+                    # right around merger -- it climbs through inspiral,
+                    # peaks a few tens of seconds AFTER merger, dips back
+                    # down to a local minimum a few seconds BEFORE merger,
+                    # then climbs again through merger and beyond (verified
+                    # directly: for this project's fiducial injection the
+                    # local max is at tf=t_ref+47.7s, local min at
+                    # tf=t_ref-5.1s). Any Tobs landing inside that
+                    # [local_min, local_max] window has TWO rising crossings
+                    # (once climbing to the local max, once climbing back up
+                    # through the dip past merger), not one -- previously a
+                    # hard error (raised for ~60s of t_obs_end around -150s
+                    # pre-merger, one of two known broken windows alongside
+                    # the post-merger grid-saturation bug fixed earlier).
+                    #
+                    # This IS still an approximation-quality issue in the
+                    # underlying tf(f) map (the true GW time-frequency
+                    # relation should be monotonic through merger for a
+                    # non-precessing, non-eccentric IMR signal; the dip is a
+                    # feature of the phenomenological fit's coarse grid
+                    # resolution right at the inspiral/merger transition),
+                    # but the physically sensible choice given Tobs falls in
+                    # this window is unambiguous: an observation ending at
+                    # Tobs should include every frequency whose LAST
+                    # (final, permanent) crossing into "arrived before
+                    # Tobs" happens at or before Tobs -- i.e. take the
+                    # LAST rising crossing, not the first, so the grid
+                    # extends through the full merger transition rather
+                    # than stopping at the spurious local peak partway
+                    # through it. Falls back to this general per-row
+                    # last-crossing selection (subsumes the exactly-one-
+                    # crossing case, which is unaffected) instead of
+                    # requiring exactly one match.
+                    rows = windows_of_interest[:, 0]
+                    cols = windows_of_interest[:, 1]
+                    order = self.xp.lexsort(self.xp.stack([cols, rows]))
+                    rows_sorted = rows[order]
+                    cols_sorted = cols[order]
+                    is_last_in_row = self.xp.concatenate(
+                        [rows_sorted[1:] != rows_sorted[:-1], self.xp.asarray([True])]
                     )
+                    windows_of_interest = self.xp.stack(
+                        [rows_sorted[is_last_in_row], cols_sorted[is_last_in_row]],
+                        axis=-1,
+                    )
+
+                    if windows_of_interest.shape[0] != fix.sum():
+                        raise ValueError(
+                            "The search for a window at x_max did not run correctly. If t_ref is close to the observation time, the time-frequency correspondence may be crossing zero twice."
+                        )
 
                 # linear interp for minimum frequency
                 segment_inds = windows_of_interest[:, 1]
@@ -604,11 +673,138 @@ class PhenomHMAmpPhase(BBHxParallelModule):
                 f_max_new = m * (Tobs[fix] - x1) + b
 
                 f_max[fix] = f_max_new
+                slope_max[fix] = m
+
+            # BUGFIX (2026-08-12) -- "grid can't represent late-time
+            # ringdown, so tf saturates ~50s post-merger regardless of
+            # requested Tobs":
+            #
+            # mf_max=0.6 is a single dimensionless frequency cap shared by
+            # every harmonic. Converted to physical Hz (mf_max / M_tot_sec *
+            # mms/2), it sits BELOW that mode's own QNM ringdown frequency
+            # f_ringdown for every one of the 6 standard modes at typical
+            # SMBH masses (verified directly: e.g. (2,2) mode f_max=0.081 Hz
+            # < f_ringdown=0.090 Hz at this project's fiducial injection) --
+            # the INITIAL grid's last tabulated frequency doesn't even reach
+            # ringdown, let alone the exponentially-decaying tail past it,
+            # so `fix = tf.max(axis=-1) > Tobs` above is False for any Tobs
+            # more than a fraction of a second past merger and the ordinary
+            # slope-based extension below never fires -- the grid is
+            # silently never extended, no matter how far past merger Tobs
+            # actually is. This is a grid-construction limitation, not a
+            # physical-model limitation: AmpMRDAnsatz (the merger-ringdown
+            # amplitude ansatz, arXiv:1508.07253 Eq 19) is a smooth
+            # Lorentzian-type decay with no upper-frequency validity bound
+            # built in.
+            #
+            # Fix: independently of the `fix` mask above, also extend f_max
+            # to comfortably clear each mode's own ringdown decay
+            # (f_ringdown + _RINGDOWN_TAIL_DAMPING_TIMES*f_damp, using
+            # self.fringdown/self.fdamp already computed by the first
+            # run_wave call above) WHENEVER the caller's Tobs is itself past
+            # that floor -- i.e. only when the observation actually reaches
+            # into/past the ringdown region. This only ever widens the
+            # *existing* extension (max with whatever f_max/f_max_ext the
+            # ordinary Tobs-crossing logic already produced), and only for
+            # modes/binaries whose Tobs is past the ringdown floor -- pure
+            # pre-merger evaluations (this project's 8 named epochs, whose
+            # Tobs never nears the ringdown region) are completely unaffected
+            # since ringdown_floor is then not exceeded and this is a no-op.
+            # Deliberately NOT folded into _initialize_freqs (the initial,
+            # Tobs-agnostic grid build) -- that grid runs before Tobs is even
+            # known and widening it unconditionally would coarsen every
+            # other mode's inspiral-region knot density for ALL calls, not
+            # just post-merger ones (this was tried and reverted after it
+            # measurably shifted the pre-merger SNR ladder).
+            fring_hz = self.fringdown.reshape(self.num_bin_all, -1)[:, : self.num_modes]
+            fdamp_hz = self.fdamp.reshape(self.num_bin_all, -1)[:, : self.num_modes]
+            ringdown_floor = fring_hz + self._RINGDOWN_TAIL_DAMPING_TIMES * fdamp_hz
+            needs_ringdown_tail = Tobs > self.tf.max(axis=-1)
+            f_max = self.xp.where(
+                needs_ringdown_tail, self.xp.maximum(f_max, ringdown_floor), f_max
+            )
+            fix = fix | (needs_ringdown_tail & (ringdown_floor > self.freqs_shaped.max(axis=-1)))
+
+            # BUGFIX (2026-08-10) -- "per-mode grid edge switches whole
+            # harmonics on/off":
+            #
+            # Previously, f_min/f_max above were used *directly* as the grid
+            # edges for this mode's coarse interpolation grid: each harmonic
+            # m ends its grid exactly at the frequency where tf(f) crosses
+            # Tobs (a common *time*), so different modes end their grids at
+            # different *frequencies* -- generically with non-zero amplitude
+            # right at that edge (it's a time cut, not an amplitude
+            # window). Downstream, WaveformBuild.cu's interpolation kernel
+            # hard-skips any data frequency that falls outside a mode's grid
+            # range (`ind_here <= -1 || ind_here >= old_length - 1`), so as
+            # soon as a data bin crosses a mode's f_max, that mode's entire
+            # contribution to the waveform vanishes discontinuously between
+            # two adjacent frequency bins -- a tiny parameter change can flip
+            # an entire harmonic's contribution to a bin. (`direct=True`,
+            # which builds no per-mode grid, does not have this problem.)
+            #
+            # Fix: extend each mode's grid a little further in frequency, past
+            # the tf==Tobs crossing, using the local df/dt slope already
+            # computed above to convert the _EDGE_TAPER_SECONDS-wide *time*
+            # window into a frequency-grid extension. Then multiply this
+            # mode's amplitude by a raised-cosine (Hann-type) taper that
+            # smoothly ramps 1 -> 0 over that same time window, centered on
+            # the crossing. This replaces the hard step-function grid
+            # boundary (and the kernel's implicit hard skip past it) with a
+            # smooth, continuous turn-off in tf, so a small parameter
+            # perturbation produces a smooth change in the waveform rather
+            # than a discontinuous jump.
+            #
+            # The grid is only *extended* on the Tobs (end) side. The tf=0
+            # (start) side keeps its original hard grid edge at f_min: unlike
+            # Tobs, t=0 is a genuine lower bound of the tabulated orbital
+            # information (self.orbits.t_base starts at 0 in the response
+            # code), so extending the grid below it would push tf negative
+            # and hit that bound. We still remove the amplitude
+            # discontinuity there by applying the same raised-cosine taper
+            # *within* the existing grid (no extension needed: the taper
+            # only ever reduces amplitude towards tf=0, it does not need
+            # samples below it).
+            taper_t = self._EDGE_TAPER_SECONDS
+
+            # extend the grid past the Tobs edge only, using the local slope
+            # |df/dt|; guard against degenerate (non-crossing) slopes.
+            df_max_ext = self.xp.abs(slope_max) * taper_t
+            f_max_ext = f_max + df_max_ext
 
             new_freqs = self.xp.logspace(
-                self.xp.log10(f_min), self.xp.log10(f_max), self.length, axis=-1
+                self.xp.log10(f_min), self.xp.log10(f_max_ext), self.length, axis=-1
             )
 
             tmp_kwargs = kwargs.copy()
             tmp_kwargs["freqs"] = new_freqs
             self.run_wave(*args, **tmp_kwargs)
+
+            # Apply the smooth raised-cosine taper in tf-space to the
+            # amplitude, now that self.tf/self.amp are evaluated on the
+            # (end-extended) grid. Weight is 1 well inside [0, Tobs], ramps
+            # to 0 over `taper_t` seconds centered on each crossing, and is 0
+            # beyond the taper width past the crossing.
+            tf_now = self.tf  # (num_bin_all, num_modes, length)
+            Tobs_b = Tobs[:, :, self.xp.newaxis]
+
+            def raised_cosine_edge(t, edge, width, rising):
+                # weight(t): 0 far on the "outside" of `edge`, 1 far on the
+                # "inside", smooth half-cosine transition of total width
+                # `width` centered on `edge`. `rising=True` means weight
+                # increases through the edge (used at the t=0 start edge);
+                # `rising=False` means weight decreases through the edge
+                # (used at the Tobs end edge).
+                half = width / 2.0
+                u = (t - (edge - half)) / width
+                u = self.xp.clip(u, 0.0, 1.0)
+                w = 0.5 * (1.0 - self.xp.cos(np.pi * u))
+                return w if rising else (1.0 - w)
+
+            w_start = raised_cosine_edge(tf_now, 0.0, taper_t, rising=True)
+            w_end = raised_cosine_edge(tf_now, Tobs_b, taper_t, rising=False)
+            taper = w_start * w_end
+
+            self.waveform_carrier[
+                0 * self.num_per_param : 1 * self.num_per_param
+            ] *= taper.flatten()

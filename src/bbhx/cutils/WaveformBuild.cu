@@ -44,14 +44,54 @@ cmplx get_ampphasefactor(double amp, double phase, double phaseShift)
     return amp * gcmplx::exp(cmplx(0.0, phase + phaseShift));
 }
 
+// BUGFIX (2026-08-11): combine_information previously hard-cut any (tf,
+// t_start, t_end) triple outside the observation window to exactly zero.
+// This is downstream of, and independent from, the raised-cosine amplitude
+// taper phenomhm.py applies to the coarse per-mode grid before this kernel
+// runs (PhenomHMAmpPhase.__call__, "BUGFIX (2026-08-10)") -- so even a
+// perfectly-smoothed coarse-grid amplitude was thrown away by a second,
+// untapered hard step right here, on the WaveformBuild side, undoing the
+// smoothing and reintroducing the same discontinuous per-mode on/off
+// switching the earlier patch was meant to fix. Confirmed directly: a lam
+// perturbation of ~4.86 microradians flips a single (4,4)-mode frequency
+// bin from ~8.5e-19 amplitude to EXACTLY 0.0 with a transition width of
+// ~6e-15 rad (a literal float64 step, not a taper) -- this is that cut.
+//
+// Fix: replace the hard window with the same raised-cosine (Hann-type) taper
+// convention used on the Python side (10s half-window at each edge), applied
+// multiplicatively to amp instead of a binary in/out decision. weight(tf) is
+// 1 well inside [t_start, t_end], ramps smoothly to 0 over
+// EDGE_TAPER_SECONDS centered on each edge, and is treated as always-1 at
+// the end edge when t_end <= 0.0 (the existing "no upper bound" sentinel).
+#define EDGE_TAPER_SECONDS 10.0
+
+CUDA_CALLABLE_MEMBER
+double raised_cosine_weight(double t, double edge, double width, bool rising)
+{
+    // weight(t): 0 far on the "outside" of `edge`, 1 far on the "inside",
+    // smooth half-cosine transition of total width `width` centered on
+    // `edge`. rising=true -> weight increases through edge (t_start);
+    // rising=false -> weight decreases through edge (t_end).
+    double half = width / 2.0;
+    double u = (t - (edge - half)) / width;
+    if (u < 0.0) u = 0.0;
+    if (u > 1.0) u = 1.0;
+    double w = 0.5 * (1.0 - cos(PI * u));
+    return rising ? w : (1.0 - w);
+}
+
 CUDA_CALLABLE_MEMBER
 void combine_information(cmplx *channel1, cmplx *channel2, cmplx *channel3, double amp, double phase, double tf, cmplx transferL1, cmplx transferL2, cmplx transferL3, double t_start, double t_end)
 {
-    if (((tf >= t_start)) && ((tf <= t_end) || (t_end <= 0.0)))
+    double w_start = raised_cosine_weight(tf, t_start, EDGE_TAPER_SECONDS, true);
+    double w_end = (t_end <= 0.0) ? 1.0 : raised_cosine_weight(tf, t_end, EDGE_TAPER_SECONDS, false);
+    double taper = w_start * w_end;
+
+    if (taper > 0.0)
     {
-        // this is the final waveform combination
-        // only happens if it is in the time bounds
-        cmplx amp_phase_term = amp * gcmplx::exp(cmplx(0.0, phase));
+        // this is the final waveform combination, smoothly tapered at the
+        // observation-window edges instead of hard-cut
+        cmplx amp_phase_term = (amp * taper) * gcmplx::exp(cmplx(0.0, phase));
 
         *channel1 = gcmplx::conj(transferL1 * amp_phase_term);
         *channel2 = gcmplx::conj(transferL2 * amp_phase_term);

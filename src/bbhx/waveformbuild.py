@@ -528,7 +528,23 @@ class BBHWaveformFD(BBHxParallelModule):
 
         phi_ref_amp_phase = np.zeros_like(m1)
 
-        Tobs = t_end - t_start
+        # BUGFIX (2026-08-10): the coarse per-mode interpolation grid built by
+        # amp_phase_gen trims tf against a *duration* window (t_end - t_start,
+        # measured from t_start = tSSBfromLframe(0, lam, beta) which is
+        # nonzero -- e.g. ~285s for typical LISA sky positions), while the
+        # downstream kernel (WaveformBuild.cu, combine_information /
+        # TDI/fill_waveform) masks the very same tf against the *absolute*
+        # t_start/t_end (see below, t_start/t_end arrays passed to
+        # self.waveform_gen / self.interp_response). Passing the plain
+        # duration here makes the grid trim happen strictly before the
+        # absolute-time mask ever binds, silently truncating the observation
+        # by ~t_start seconds (the grid, not the mask, does the cutting).
+        #
+        # Fix: give the grid a comfortable absolute-time margin (t_end + 60s)
+        # so the grid trim can never be the tighter of the two cuts; the
+        # kernel's absolute-time mask (t_start, t_end) is then what actually
+        # determines the observation window, as intended.
+        Tobs = t_end + 60.0
         self.amp_phase_gen(
             m1,
             m2,
